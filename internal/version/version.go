@@ -127,8 +127,12 @@ func CheckOperator(ver string) CompatResult {
 	if requested == "" {
 		requested = bom.DefaultVersion
 	}
-	// BundleFor also resolves previews. Only released bundles are upgrade targets by default.
-	released := bom.SupportedVersions()
+	return checkVersion(requested, bom.SupportedVersions(), bom.AllVersions())
+}
+
+// checkVersion reports whether requested is released, a preview (in all but not released) or
+// unknown. Only released versions are upgrade targets by default.
+func checkVersion(requested string, released, all []string) CompatResult {
 	res := CompatResult{
 		Supported:         slices.Contains(released, requested),
 		Requested:         requested,
@@ -137,7 +141,7 @@ func CheckOperator(ver string) CompatResult {
 	switch {
 	case res.Supported:
 		res.Message = fmt.Sprintf("%s is supported by this CLI build", requested)
-	case slices.Contains(bom.AllVersions(), requested):
+	case slices.Contains(all, requested):
 		res.Preview = true
 		res.Message = fmt.Sprintf("%s is a preview version", requested)
 	default:

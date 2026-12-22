@@ -142,7 +142,7 @@ change that list. Use a matching CLI release when upgrading the platform.
 `ilmctl platform upgrade --to` rejects a preview or unknown version by default.
 For example, the v1.2.0 BOM lists 2.21.0 as released and 2.22.0 as a preview.
 To opt in to an unsupported forward upgrade, pass `--force`. The CLI writes a
-warning to stderr and identifies a known preview. The target must still be newer
+warning to stderr and identifies a known preview. The target must still be a version number newer
 than the current version. Use `--dry-run` to check the request without patching
 the Platform.
 
