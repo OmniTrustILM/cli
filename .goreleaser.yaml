@@ -77,7 +77,7 @@ checksum:
 # cosign v3 defaults to the TUF signing-config path and the new bundle format,
 # both of which demand --bundle; without the two opt-outs below it refuses with
 # "must provide --bundle with --signing-config or --use-signing-config". The
-# flags are verified against cosign v3.0.2, which release.yml pins.
+# flags are verified against cosign v3.1.7, which release.yml pins.
 signs:
   - cmd: cosign
     artifacts: checksum
