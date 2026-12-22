@@ -345,63 +345,128 @@ func TestSmoke(t *testing.T) {
 	})
 }
 
-// TestDepsKeycloak is the key live validation of internal/manifest/deps.go
-// against the REAL upstream Keycloak 26.6.3 manifest. It installs the
-// keycloak-operator through the CLI, then asserts:
-//   - the keycloak-operator Deployment becomes Available,
-//   - each container carries the two all-namespaces env vars set to
-//     JOSDK_ALL_NAMESPACES (not the upstream default JOSDK_WATCH_CURRENT), and
-//   - the synthesized ClusterRole + ClusterRoleBindings exist and reference the
-//     upstream cluster roles keycloak{,realmimport}controller-cluster-role.
-//
-// It fetches manifests from the internet, so it is gated behind ILM_E2E_DEPS=1
-// to keep the default run lighter and offline-friendly; `make e2e` sets it.
+// TestDepsKeycloak exercises two separate Kind clusters. For the upgrade case,
+// first run ilmctl v1.1.0 deps install --only keycloak in the target cluster,
+// then run ILM_E2E_KEYCLOAK_UPGRADE=1 make e2e E2E_CLUSTER=<that cluster>.
 func TestDepsKeycloak(t *testing.T) {
 	if os.Getenv("ILM_E2E_DEPS") != "1" {
-		t.Skip("e2e: set ILM_E2E_DEPS=1 to run the Keycloak deps live validation (needs internet)")
+		t.Skip("e2e: set ILM_E2E_DEPS=1 for the Keycloak install test")
 	}
 	if !clusterReachable() {
-		t.Skip("e2e: no reachable Kubernetes cluster via KUBECONFIG; skipping")
+		t.Skip("e2e: no reachable Kubernetes cluster via KUBECONFIG")
 	}
 
-	// Install keycloak. The keycloak-operator does not depend on cert-manager,
-	// so `--only keycloak` is sufficient.
-	stdout, stderr, code := run(t, "", "deps", "install", "--only", "keycloak")
-	if code != 0 {
-		t.Fatalf("deps install --only keycloak exited %d;\nstdout:\n%s\nstderr:\n%s", code, stdout, stderr)
+	install := []string{"deps", "install", "--only", keycloakNamespace}
+	if os.Getenv("ILM_E2E_KEYCLOAK_UPGRADE") == "1" {
+		t.Log("upgrade from ilmctl v1.1.0")
+		assertKeycloakImage(t, "26.6.3")
+		assertLegacyGrants(t, true)
+		runInstall(t, append(install, "--dry-run")...)
+		assertLegacyGrants(t, true)
+		opDir := requirePreconditions(t)
+		// RabbitMQ submits Certificates during init. Start the webhook first
+		// so its startup time cannot mask the Keycloak upgrade result.
+		runInstall(t, "deps", "install", "--only", "cert-manager")
+		waitDeploymentAvailable(t, "cert-manager", 5*time.Minute)
+		runInstall(t, "init", "--with-deps", "--from-source", opDir, "-n", operatorNamespace, "--create-namespace")
+	} else {
+		t.Log("install Keycloak prerequisites")
+		runInstall(t, install...)
 	}
+	assertKeycloakInstallation(t)
+	runInstall(t, install...)
+	assertKeycloakInstallation(t)
+	assertKeycloakReconciles(t)
+}
 
-	// The operator Deployment must become Available.
-	waitDeploymentAvailable(t, keycloakNamespace, 5*time.Minute)
-
-	// The Deployment name upstream is `keycloak-operator`.
-	if _, dcode := kubectl(t, "-n", keycloakNamespace, "get", "deployment", "keycloak-operator"); dcode != 0 {
-		t.Fatalf("keycloak-operator Deployment not found in ns %s", keycloakNamespace)
+func runInstall(t *testing.T, args ...string) {
+	t.Helper()
+	if _, stderr, code := run(t, "", args...); code != 0 {
+		t.Fatalf("%s exited %d: %s", strings.Join(args, " "), code, stderr)
 	}
+}
 
-	// Assert the all-namespaces env vars are present with value
-	// JOSDK_ALL_NAMESPACES on the operator container. The upstream manifest
-	// ships these two keys set to JOSDK_WATCH_CURRENT; the CLI must flip them.
-	for _, key := range []string{
-		"QUARKUS_OPERATOR_SDK_CONTROLLERS_KEYCLOAKCONTROLLER_NAMESPACES",
-		"QUARKUS_OPERATOR_SDK_CONTROLLERS_KEYCLOAKREALMIMPORTCONTROLLER_NAMESPACES",
+func assertKeycloakImage(t *testing.T, version string) {
+	t.Helper()
+	got, code := kubectl(t, "-n", keycloakNamespace, "get", "deployment/keycloak-operator", "-o", "jsonpath={.spec.template.spec.containers[0].image}")
+	if code != 0 || got != "quay.io/keycloak/keycloak-operator:"+version {
+		t.Fatalf("expected Keycloak Operator %s, got %q (exit %d)", version, got, code)
+	}
+}
+
+func assertLegacyGrants(t *testing.T, want bool) {
+	t.Helper()
+	for _, resource := range []string{
+		"clusterrolebinding/keycloak-operator-allns-controller",
+		"clusterrolebinding/keycloak-operator-allns-realmimport",
+		"clusterrolebinding/keycloak-operator-allns-role",
+		"clusterrole/keycloak-operator-allns-role",
 	} {
-		val := envValueFromDeployment(t, key)
-		if val != envAllNamespaces {
-			t.Errorf("keycloak-operator env %s = %q; want %q (operator would watch only its own namespace)", key, val, envAllNamespaces)
+		out, code := kubectl(t, "get", resource, "--ignore-not-found", "-o", "name")
+		if code != 0 || (strings.TrimSpace(out) != "") != want {
+			t.Fatalf("%s present should be %t, got %q (exit %d)", resource, want, out, code)
 		}
 	}
+}
 
-	// Assert the synthesized cluster-scoped RBAC exists.
-	assertClusterRoleExists(t, "keycloak-operator-allns-role")
-	assertClusterRoleBindingRefs(t, "keycloak-operator-allns-controller", "keycloakcontroller-cluster-role")
-	assertClusterRoleBindingRefs(t, "keycloak-operator-allns-realmimport", "keycloakrealmimportcontroller-cluster-role")
-	assertClusterRoleBindingRefs(t, "keycloak-operator-allns-role", "keycloak-operator-allns-role")
+func assertKeycloakInstallation(t *testing.T) {
+	t.Helper()
+	assertKeycloakImage(t, "26.8.1")
+	waitDeploymentAvailable(t, keycloakNamespace, 5*time.Minute)
+	assertLegacyGrants(t, false)
+	for _, name := range []string{"keycloak", "keycloakrealmimport", "keycloakoidcclient", "keycloaksamlclient"} {
+		crd := "crd/" + name + "s.k8s.keycloak.org"
+		if _, code := kubectl(t, "wait", crd, "--for=condition=Established", "--timeout=30s"); code != 0 {
+			t.Fatalf("%s is not established", crd)
+		}
+		key := "QUARKUS_OPERATOR_SDK_CONTROLLERS_" + strings.ToUpper(name) + "CONTROLLER_NAMESPACES"
+		if got := envValueFromDeployment(t, key); got != envAllNamespaces {
+			t.Fatalf("%s = %q, want %s", key, got, envAllNamespaces)
+		}
+	}
+}
 
-	// The referenced upstream cluster roles must actually be ClusterRoles (the
-	// binding would dangle otherwise).
-	assertClusterRoleExists(t, "keycloakcontroller-cluster-role")
-	assertClusterRoleExists(t, "keycloakrealmimportcontroller-cluster-role")
+// A newly created StatefulSet proves that the operator actually observed and
+// reconciled the CR outside its own namespace, even on a reused Kind cluster.
+func assertKeycloakReconciles(t *testing.T) {
+	t.Helper()
+	ns := "ilmctl-kc-" + time.Now().UTC().Format("20060102150405")
+	if _, code := kubectl(t, "create", "namespace", ns); code != 0 {
+		t.Fatalf("cannot create test namespace %s", ns)
+	}
+	t.Cleanup(func() {
+		if _, code := kubectl(t, "delete", "namespace", ns, "--wait=false"); code != 0 {
+			t.Errorf("failed to clean up test namespace %s", ns)
+		}
+	})
+	path := filepath.Join(t.TempDir(), "keycloak.yaml")
+	const cr = `apiVersion: k8s.keycloak.org/v2beta1
+kind: Keycloak
+metadata:
+  name: sample
+spec:
+  instances: 1
+  http:
+    httpEnabled: true
+  hostname:
+    hostname: keycloak.example.test
+  ingress:
+    enabled: false
+`
+	if err := os.WriteFile(path, []byte(cr), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, code := kubectl(t, "-n", ns, "create", "-f", path); code != 0 {
+		t.Fatalf("cannot create Keycloak in %s", ns)
+	}
+	if _, code := kubectl(t, "-n", ns, "wait", "--for=create", "statefulset/sample", "--timeout=90s"); code != 0 {
+		status, _ := kubectl(t, "-n", ns, "get", "keycloak/sample", "-o", "jsonpath={.status}")
+		t.Fatalf("operator did not reconcile Keycloak in %s: %s", ns, status)
+	}
+	image, code := kubectl(t, "-n", ns, "get", "statefulset/sample", "-o", "jsonpath={.spec.template.spec.containers[0].image}")
+	if code != 0 || image != "quay.io/keycloak/keycloak:26.8.1" {
+		t.Fatalf("unexpected managed Keycloak image %q (exit %d)", image, code)
+	}
 }
 
 // waitDeploymentAvailable polls kubectl rollout status for every Deployment in
@@ -460,28 +525,6 @@ func envValueFromDeployment(t *testing.T, key string) string {
 		return ""
 	}
 	return strings.TrimSpace(out)
-}
-
-// assertClusterRoleExists fails the test if the named ClusterRole is absent.
-func assertClusterRoleExists(t *testing.T, name string) {
-	t.Helper()
-	if _, code := kubectl(t, "get", "clusterrole", name); code != 0 {
-		t.Errorf("expected ClusterRole %q to exist", name)
-	}
-}
-
-// assertClusterRoleBindingRefs fails the test if the ClusterRoleBinding is
-// absent or does not reference the expected ClusterRole.
-func assertClusterRoleBindingRefs(t *testing.T, name, wantRoleRef string) {
-	t.Helper()
-	out, code := kubectl(t, "get", "clusterrolebinding", name, "-o", "jsonpath={.roleRef.name}")
-	if code != 0 {
-		t.Errorf("expected ClusterRoleBinding %q to exist", name)
-		return
-	}
-	if got := strings.TrimSpace(out); got != wantRoleRef {
-		t.Errorf("ClusterRoleBinding %q roleRef = %q; want %q", name, got, wantRoleRef)
-	}
 }
 
 // assertValidZip verifies the bundle is a readable, non-empty zip archive.

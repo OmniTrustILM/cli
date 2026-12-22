@@ -31,14 +31,21 @@ $ ilmctl platform get         # list platforms, then describe / logs / events as
 
 ## Bootstrap a fresh cluster
 
+Both `ilmctl deps install --only keycloak` and `ilmctl init --with-deps` install
+Keycloak Operator 26.8.1 in the `keycloak` namespace. If the cluster already
+runs Keycloak, [review the upgrade steps](./upgrades.md#upgrading-the-keycloak-prerequisite)
+before running either command.
+
 ```console
 # 1. Check prerequisites for the modes you intend to run (here: all managed,
 #    matching the Platform generated in step 4). Without mode flags, --pre has
 #    no intended modes and requires no upstream operators.
 $ ilmctl check --pre --db-mode managed --messaging-mode managed --keycloak-mode managed
 
-# 2. Install the pinned upstream operators those modes need
-#    (narrow with --only; alternatively pass --with-deps to init).
+# 2. On a fresh cluster, start cert-manager before RabbitMQ submits certificates.
+$ ilmctl deps install --only cert-manager
+$ kubectl -n cert-manager rollout status deployment/cert-manager-webhook --timeout=5m
+#    Install the remaining prerequisites here or pass --with-deps to init.
 $ ilmctl deps install --only cnpg,rabbitmq,keycloak
 
 # 3. Install the ILM operator.
