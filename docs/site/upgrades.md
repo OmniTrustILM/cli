@@ -53,11 +53,15 @@ published checksums, so they are applied as fetched.
 
 **Back up the Keycloak database before reapplying prerequisites.** Running
 `ilmctl deps install` with Keycloak selected (the default) or `ilmctl init --with-deps`
-upgrades Keycloak Operator from 26.6.3 to 26.8.1. This also upgrades every
+upgrades Keycloak Operator from 26.6.3 to 26.8.4. This also upgrades every
 managed Keycloak server without an explicit `spec.keycloak.managed.version`,
 because its image follows the Keycloak Operator. An explicit pin stays in place.
 Review pins across namespaces and plan to keep the server and operator versions
 aligned. On ILM 2.21.0, MCP with managed identity requires Keycloak 26.8.1 or later.
+
+From Keycloak 26.8.2, a client or service account of your own that calls the Admin
+REST API needs the `kc-admin-api` client scope. Assign it after the upgrade;
+without it, the calls answer 401.
 
 Even on a fresh install, the CLI tries to delete the legacy grants after
 the operator rolls out. Kubernetes checks permissions before returning

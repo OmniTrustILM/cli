@@ -32,7 +32,7 @@ $ ilmctl platform get         # list platforms, then describe / logs / events as
 ## Bootstrap a fresh cluster
 
 Both `ilmctl deps install --only keycloak` and `ilmctl init --with-deps` install
-Keycloak Operator 26.8.1 in the `keycloak` namespace. If the cluster already
+Keycloak Operator 26.8.4 in the `keycloak` namespace. If the cluster already
 runs Keycloak, [review the upgrade steps](./upgrades.md#upgrading-the-keycloak-prerequisite)
 before running either command.
 

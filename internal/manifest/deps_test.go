@@ -65,7 +65,7 @@ var cannedManifests = map[string]string{
 	testKeycloakBase + "kubernetes.yml":                               keycloakResources(),
 }
 
-const testKeycloakBase = "https://raw.githubusercontent.com/keycloak/keycloak-k8s-resources/26.8.1/kubernetes/cluster-wide/"
+const testKeycloakBase = "https://raw.githubusercontent.com/keycloak/keycloak-k8s-resources/26.8.4/kubernetes/cluster-wide/"
 
 func keycloakCRD(name string) string {
 	return "apiVersion: apiextensions.k8s.io/v1\nkind: CustomResourceDefinition\nmetadata:\n  name: " + name + ".k8s.keycloak.org\n"
@@ -93,7 +93,7 @@ spec:
     spec:
       containers:
       - name: keycloak-operator
-        image: quay.io/keycloak/keycloak-operator:26.8.1
+        image: quay.io/keycloak/keycloak-operator:26.8.4
         env:
 ` + env
 }

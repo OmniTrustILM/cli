@@ -29,7 +29,7 @@ const (
 	versionCNPG             = "1.29.1"
 	versionRabbitMQ         = "v2.21.0"
 	versionRabbitMQTopology = "v1.19.2"
-	versionKeycloak         = "26.8.1"
+	versionKeycloak         = "26.8.4"
 )
 
 // Pinned upstream source URLs, kept next to the versions they encode.
