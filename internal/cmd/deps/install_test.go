@@ -50,6 +50,8 @@ func stubDepFetch(t *testing.T) func() {
 		switch {
 		case contains(ref, "cloudnative-pg"):
 			return []byte(cnpgManifest), nil
+		case contains(ref, "/cluster-wide/kubernetes.yml"):
+			return []byte("apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: keycloak-operator\n"), nil
 		case contains(ref, depCertManager):
 			return []byte(certManagerManifest), nil
 		default:
@@ -120,10 +122,11 @@ func TestDepsInstall_DryRunDoesNotPersist(t *testing.T) {
 	var out, errOut bytes.Buffer
 	o := &cli.Options{Out: &out, ErrOut: &errOut, Printer: render.NewPrinter(&out, &errOut)}
 	cmd := NewInstallCommand(o)
-	cmd.SetArgs([]string{installFlagOnly, depCertManager, "--dry-run"})
+	cmd.SetArgs([]string{installFlagOnly, depCertManager + ",keycloak", "--dry-run"})
 	require.NoError(t, cmd.Execute())
 
 	var ns corev1.Namespace
+	assert.Contains(t, out.String(), "Deployment/keycloak/keycloak-operator")
 	err := c.Typed.Get(context.Background(), ctrlclient.ObjectKey{Name: depCertManager}, &ns)
 	require.Error(t, err)
 }

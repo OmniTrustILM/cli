@@ -9,11 +9,21 @@ package manifest
 import (
 	"context"
 	"fmt"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	appsv1 "k8s.io/api/apps/v1"
+	rbacv1 "k8s.io/api/rbac/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
+	ctrlclient "sigs.k8s.io/controller-runtime/pkg/client"
+	ctrlfake "sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	"github.com/OmniTrustILM/cli/internal/capabilities"
 )
@@ -48,18 +58,44 @@ var cannedManifests = map[string]string{
 		"---\n" +
 		"apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: messaging-topology-operator\n  namespace: rabbitmq-system\n",
 
-	urlKeycloakCRDKeycloak: "" +
-		"apiVersion: apiextensions.k8s.io/v1\nkind: CustomResourceDefinition\nmetadata:\n  name: keycloaks.k8s.keycloak.org\n",
+	testKeycloakBase + "keycloakoidcclients.k8s.keycloak.org-v1.yml":  keycloakCRD("keycloakoidcclients"),
+	testKeycloakBase + "keycloakrealmimports.k8s.keycloak.org-v1.yml": keycloakCRD("keycloakrealmimports"),
+	testKeycloakBase + "keycloaks.k8s.keycloak.org-v1.yml":            keycloakCRD("keycloaks"),
+	testKeycloakBase + "keycloaksamlclients.k8s.keycloak.org-v1.yml":  keycloakCRD("keycloaksamlclients"),
+	testKeycloakBase + "kubernetes.yml":                               keycloakResources(),
+}
 
-	urlKeycloakCRDRealm: "" +
-		"apiVersion: apiextensions.k8s.io/v1\nkind: CustomResourceDefinition\nmetadata:\n  name: keycloakrealmimports.k8s.keycloak.org\n",
+const testKeycloakBase = "https://raw.githubusercontent.com/keycloak/keycloak-k8s-resources/26.8.1/kubernetes/cluster-wide/"
 
-	// The resources file omits namespaces (published for `kubectl -n keycloak`)
-	// and carries the operator Deployment with a single container.
-	urlKeycloakResources: "" +
-		"apiVersion: v1\nkind: ServiceAccount\nmetadata:\n  name: keycloak-operator\n" +
-		"---\n" +
-		"apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: keycloak-operator\nspec:\n  template:\n    spec:\n      containers:\n      - name: keycloak-operator\n        image: quay.io/keycloak/keycloak-operator:26.6.3\n",
+func keycloakCRD(name string) string {
+	return "apiVersion: apiextensions.k8s.io/v1\nkind: CustomResourceDefinition\nmetadata:\n  name: " + name + ".k8s.keycloak.org\n"
+}
+
+// Mirror the upstream namespace omissions without vendoring the release.
+func keycloakResources() string {
+	const subject = "subjects:\n- kind: ServiceAccount\n  name: keycloak-operator\n"
+	const binding = "---\napiVersion: rbac.authorization.k8s.io/v1\nkind: ClusterRoleBinding\nmetadata:\n  name: "
+	resources := "apiVersion: v1\nkind: ServiceAccount\nmetadata:\n  name: keycloak-operator\n" +
+		binding + "keycloak-operator-clusterrole-binding\n" + subject + "  namespace: keycloak\n" +
+		"---\napiVersion: rbac.authorization.k8s.io/v1\nkind: RoleBinding\nmetadata:\n  name: keycloak-operator-view\n" + subject
+	env := ""
+	for _, name := range []string{"keycloak", "keycloakrealmimport", "keycloakoidcclient", "keycloaksamlclient"} {
+		resources += binding + name + "controller-cluster-role-binding\n" + subject
+		env += "        - name: QUARKUS_OPERATOR_SDK_CONTROLLERS_" + strings.ToUpper(name) + "CONTROLLER_NAMESPACES\n          value: JOSDK_ALL_NAMESPACES\n"
+	}
+	return resources + `---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: keycloak-operator
+spec:
+  template:
+    spec:
+      containers:
+      - name: keycloak-operator
+        image: quay.io/keycloak/keycloak-operator:26.8.1
+        env:
+` + env
 }
 
 // recordingFetch returns a depFetch stand-in that serves cannedManifests and
@@ -97,12 +133,16 @@ func TestInstallDeps_All_FetchesPinnedURLs(t *testing.T) {
 	require.NoError(t, err)
 
 	// Every pinned URL is fetched; RabbitMQ fetches BOTH of its URLs and
-	// Keycloak fetches all three of its files.
+	// Keycloak fetches all five of its files.
 	want := []string{
 		urlCertManager,
 		urlCNPG,
 		urlRabbitMQCluster, urlRabbitMQTopology,
-		urlKeycloakCRDKeycloak, urlKeycloakCRDRealm, urlKeycloakResources,
+		testKeycloakBase + "keycloakoidcclients.k8s.keycloak.org-v1.yml",
+		testKeycloakBase + "keycloakrealmimports.k8s.keycloak.org-v1.yml",
+		testKeycloakBase + "keycloaks.k8s.keycloak.org-v1.yml",
+		testKeycloakBase + "keycloaksamlclients.k8s.keycloak.org-v1.yml",
+		testKeycloakBase + "kubernetes.yml",
 	}
 	assert.Equal(t, want, *fetched, "deps must fetch their exact pinned URLs in order")
 
@@ -194,42 +234,49 @@ func TestInstallDeps_FetchError_NamesDepAndURL(t *testing.T) {
 	assert.Contains(t, err.Error(), urlCNPG, "error must name the offending URL")
 }
 
-// TestInstallDeps_Keycloak_NamespaceEnvRBAC asserts the full Keycloak handling
-// hermetically: it captures every object applied (via a DryRunClient Applier
-// and a recording fetch), then inspects the actual unstructured objects the
-// builder produced.
 func TestInstallDeps_Keycloak_NamespaceEnvRBAC(t *testing.T) {
-	fetch, fetched := recordingFetch(t)
+	fetch, _ := recordingFetch(t)
 	withFetch(t, fetch)
-
 	crds, controller := keycloakObjects(t)
-
-	// All three Keycloak files are fetched.
-	assert.Equal(t, []string{urlKeycloakCRDKeycloak, urlKeycloakCRDRealm, urlKeycloakResources}, *fetched)
-
-	// (1) The keycloak Namespace is applied first, ahead of the CRDs.
-	require.NotEmpty(t, crds)
+	require.Len(t, crds, 5)
 	assert.Equal(t, kindNamespace, crds[0].GetKind())
 	assert.Equal(t, keycloakNamespace, crds[0].GetName())
-
-	// (2) The operator Deployment has both all-namespaces env vars on its
-	// container after processing.
 	dep := findObj(controller, kindDeployment, keycloakOperatorSA)
-	require.NotNil(t, dep, "keycloak-operator Deployment must be present")
-	envKeys := operatorEnvKeys(t, dep)
-	assert.Contains(t, envKeys, envKeycloakControllerNS)
-	assert.Contains(t, envKeys, envKeycloakRealmImportNS)
-	assert.Equal(t, envAllNamespaces, envKeys[envKeycloakControllerNS])
-	assert.Equal(t, envAllNamespaces, envKeys[envKeycloakRealmImportNS])
+	require.NotNil(t, dep)
+	assert.Equal(t, keycloakNamespace, dep.GetNamespace())
+	env := operatorEnvKeys(t, dep)
+	require.Len(t, env, 4)
+	for _, name := range []string{"keycloak", "keycloakrealmimport", "keycloakoidcclient", "keycloaksamlclient"} {
+		require.NotNil(t, findObj(crds, kindCRD, name+"s.k8s.keycloak.org"))
+		assert.Equal(t, "JOSDK_ALL_NAMESPACES", env["QUARKUS_OPERATOR_SDK_CONTROLLERS_"+strings.ToUpper(name)+"CONTROLLER_NAMESPACES"])
+		assertBindingNamespace(t, controller, kindClusterRoleBinding, name+"controller-cluster-role-binding", "")
+	}
+	assertBindingNamespace(t, controller, kindClusterRoleBinding, "keycloak-operator-clusterrole-binding", "")
+	assertBindingNamespace(t, controller, "RoleBinding", "keycloak-operator-view", keycloakNamespace)
+	for _, obj := range controller {
+		assert.NotContains(t, obj.GetName(), "keycloak-operator-allns-")
+	}
+}
 
-	// (3) The 1 ClusterRole + 3 ClusterRoleBindings are present with the right
-	// names, roleRefs and subject.
-	role := findObj(controller, kindClusterRole, keycloakAllNsRole)
-	require.NotNil(t, role, "keycloak-operator-allns-role ClusterRole must be present")
-
-	assertBinding(t, controller, "keycloak-operator-allns-controller", keycloakControllerRoleRef)
-	assertBinding(t, controller, "keycloak-operator-allns-realmimport", keycloakRealmImportRoleRef)
-	assertBinding(t, controller, keycloakAllNsRole, keycloakAllNsRole)
+func TestBuildKeycloak_PreservesExplicitNamespaceAndNonServiceAccounts(t *testing.T) {
+	withFetch(t, fetchWithKeycloakResources(keycloakResources()+`---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata: {name: mixed, namespace: other}
+subjects:
+- {kind: User, name: user}
+- {kind: ServiceAccount, name: example, namespace: other}
+- {kind: ServiceAccount, name: keycloak-operator}
+`))
+	_, controller := keycloakObjects(t)
+	b := findObj(controller, "RoleBinding", "mixed")
+	require.NotNil(t, b)
+	assert.Equal(t, "other", b.GetNamespace())
+	assert.Equal(t, []any{
+		map[string]any{keyKind: "User", keyName: "user"},
+		map[string]any{keyKind: kindServiceAccount, keyName: "example", keyNamespace: "other"},
+		map[string]any{keyKind: kindServiceAccount, keyName: keycloakOperatorSA, keyNamespace: keycloakNamespace},
+	}, b.Object["subjects"])
 }
 
 // keycloakObjects runs the Keycloak builder and returns its (crds, controller)
@@ -273,26 +320,12 @@ func operatorEnvKeys(t *testing.T, dep *unstructured.Unstructured) map[string]st
 	return out
 }
 
-// assertBinding verifies a ClusterRoleBinding by name: correct roleRef and the
-// keycloak-operator ServiceAccount subject in the keycloak namespace.
-func assertBinding(t *testing.T, objs []*unstructured.Unstructured, name, roleRef string) {
+func assertBindingNamespace(t *testing.T, objs []*unstructured.Unstructured, kind, name, ns string) {
 	t.Helper()
-	b := findObj(objs, kindClusterRoleBinding, name)
-	require.NotNilf(t, b, "ClusterRoleBinding %s must be present", name)
-
-	gotRoleRef, _, _ := unstructured.NestedString(b.Object, "roleRef", "name")
-	assert.Equalf(t, roleRef, gotRoleRef, "%s roleRef", name)
-	gotKind, _, _ := unstructured.NestedString(b.Object, "roleRef", keyKind)
-	assert.Equal(t, kindClusterRole, gotKind)
-
-	subjects, found, _ := unstructured.NestedSlice(b.Object, "subjects")
-	require.Truef(t, found, "%s must have subjects", name)
-	require.Len(t, subjects, 1)
-	subj, ok := subjects[0].(map[string]any)
-	require.True(t, ok)
-	assert.Equal(t, "ServiceAccount", subj[keyKind])
-	assert.Equal(t, keycloakOperatorSA, subj["name"])
-	assert.Equal(t, keycloakNamespace, subj[keyNamespace])
+	b := findObj(objs, kind, name)
+	require.NotNil(t, b, name)
+	assert.Equal(t, ns, b.GetNamespace(), name)
+	assert.Equal(t, []any{map[string]any{keyKind: kindServiceAccount, keyName: keycloakOperatorSA, keyNamespace: keycloakNamespace}}, b.Object["subjects"], name)
 }
 
 // TestInstallDeps_DeterministicOrder asserts the deps are applied in the fixed
@@ -341,7 +374,7 @@ func TestInstallDeps_DefaultsKeycloakNamespace(t *testing.T) {
 	crds, controller := keycloakObjects(t)
 
 	// The ServiceAccount (namespaced, published without a namespace) is defaulted.
-	sa := findObj(controller, "ServiceAccount", keycloakOperatorSA)
+	sa := findObj(controller, kindServiceAccount, keycloakOperatorSA)
 	require.NotNil(t, sa)
 	assert.Equal(t, keycloakNamespace, sa.GetNamespace())
 
@@ -368,32 +401,6 @@ func fetchWithKeycloakResources(resourcesYAML string) func(context.Context, stri
 	}
 }
 
-// operatorEnvCount counts how many times an env var name appears across the
-// Deployment's containers (raw, not deduped) — used to prove idempotency.
-func operatorEnvCount(t *testing.T, dep *unstructured.Unstructured, name string) int {
-	t.Helper()
-	containers, found, err := unstructured.NestedSlice(dep.Object, keySpec, "template", keySpec, "containers")
-	require.NoError(t, err)
-	require.True(t, found)
-	n := 0
-	for _, cAny := range containers {
-		c, ok := cAny.(map[string]any)
-		require.True(t, ok)
-		env, _ := c["env"].([]any)
-		for _, eAny := range env {
-			e, ok := eAny.(map[string]any)
-			require.True(t, ok)
-			if fmt.Sprint(e["name"]) == name {
-				n++
-			}
-		}
-	}
-	return n
-}
-
-// A fetched Keycloak manifest missing the operator Deployment means the pinned
-// upstream layout changed; the builder must fail loudly rather than ship an
-// unconfigured (namespace-scoped) operator.
 func TestBuildKeycloak_MissingOperatorDeployment_Errors(t *testing.T) {
 	withFetch(t, fetchWithKeycloakResources(
 		"apiVersion: v1\nkind: ServiceAccount\nmetadata:\n  name: keycloak-operator\n"))
@@ -404,58 +411,105 @@ func TestBuildKeycloak_MissingOperatorDeployment_Errors(t *testing.T) {
 	assert.Contains(t, err.Error(), versionKeycloak)
 }
 
-// The env mutation is idempotent: a var already set upstream is not duplicated,
-// and the missing companion var is still added.
-func TestBuildKeycloak_EnvIdempotent(t *testing.T) {
-	resources := fmt.Sprintf(
-		"apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: keycloak-operator\n"+
-			"spec:\n  template:\n    spec:\n      containers:\n      - name: keycloak-operator\n"+
-			"        image: quay.io/keycloak/keycloak-operator:26.6.3\n"+
-			"        env:\n        - name: %s\n          value: %s\n",
-		envKeycloakControllerNS, envAllNamespaces)
-	withFetch(t, fetchWithKeycloakResources(resources))
-
-	_, controller, err := buildKeycloak(context.Background())
-	require.NoError(t, err)
-
-	dep := findObj(controller, kindDeployment, keycloakOperatorSA)
-	require.NotNil(t, dep)
-	assert.Equal(t, 1, operatorEnvCount(t, dep, envKeycloakControllerNS),
-		"a pre-existing env var must not be duplicated")
-	keys := operatorEnvKeys(t, dep)
-	assert.Equal(t, envAllNamespaces, keys[envKeycloakRealmImportNS],
-		"the missing companion env var must still be added")
-}
-
-// Regression for the real upstream 26.6.3 layout: the operator Deployment ships
-// both namespace env vars set to JOSDK_WATCH_CURRENT (watch own namespace only).
-// The builder must overwrite them to JOSDK_ALL_NAMESPACES, not leave the
-// upstream default in place, so the operator watches every namespace.
-func TestBuildKeycloak_EnvOverwritesWatchCurrent(t *testing.T) {
-	const watchCurrent = "JOSDK_WATCH_CURRENT"
-	resources := fmt.Sprintf(
-		"apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: keycloak-operator\n"+
-			"spec:\n  template:\n    spec:\n      containers:\n      - name: keycloak-operator\n"+
-			"        image: quay.io/keycloak/keycloak-operator:26.6.3\n"+
-			"        env:\n"+
-			"        - name: %s\n          value: %s\n"+
-			"        - name: %s\n          value: %s\n",
-		envKeycloakControllerNS, watchCurrent,
-		envKeycloakRealmImportNS, watchCurrent)
-	withFetch(t, fetchWithKeycloakResources(resources))
-
-	_, controller, err := buildKeycloak(context.Background())
-	require.NoError(t, err)
-
-	dep := findObj(controller, kindDeployment, keycloakOperatorSA)
-	require.NotNil(t, dep)
-	keys := operatorEnvKeys(t, dep)
-	assert.Equal(t, envAllNamespaces, keys[envKeycloakControllerNS],
-		"the upstream JOSDK_WATCH_CURRENT value must be overwritten to JOSDK_ALL_NAMESPACES")
-	assert.Equal(t, envAllNamespaces, keys[envKeycloakRealmImportNS],
-		"the upstream JOSDK_WATCH_CURRENT value must be overwritten to JOSDK_ALL_NAMESPACES")
-	assert.Equal(t, 1, operatorEnvCount(t, dep, envKeycloakControllerNS),
-		"overwriting must not duplicate the key")
-	assert.Equal(t, 1, operatorEnvCount(t, dep, envKeycloakRealmImportNS),
-		"overwriting must not duplicate the key")
+func TestInstallDeps_KeycloakCleanup(t *testing.T) {
+	fetch, _ := recordingFetch(t)
+	withFetch(t, fetch)
+	deployments := schema.GroupResource{Group: "apps", Resource: "deployments"}
+	crds, controller := keycloakObjects(t)
+	established := []*unstructured.Unstructured{crd("clusters.postgresql.cnpg.io", true)}
+	for _, obj := range crds[1:] {
+		established = append(established, crd(obj.GetName(), true))
+	}
+	legacy := []string{
+		"ClusterRoleBinding/keycloak-operator-allns-controller",
+		"ClusterRoleBinding/keycloak-operator-allns-realmimport",
+		"ClusterRoleBinding/keycloak-operator-allns-role",
+		"ClusterRole/keycloak-operator-allns-role",
+	}
+	for _, tt := range []struct {
+		name                                      string
+		mode                                      DryRunMode
+		other, conflict, missing, pending, denied bool
+		wantErr                                   string
+		wantDeletes                               []string
+	}{
+		{name: "upgrade", wantDeletes: legacy},
+		{name: "client dry run", mode: DryRunClient},
+		{name: "server dry run", mode: DryRunServer},
+		{name: "cnpg only", other: true},
+		{name: "apply conflict", conflict: true, wantErr: "conflict"},
+		{name: "missing deployment", missing: true, wantErr: "context canceled"},
+		{name: "previous deployment available", pending: true, wantErr: "context canceled"},
+		{name: "cleanup forbidden", denied: true, wantErr: "keycloak-operator-allns-realmimport", wantDeletes: legacy[:2]},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+			defer cancel()
+			c := testClient(t, established...)
+			var deleted []string
+			applied, reads := 0, 0
+			c.Typed = ctrlfake.NewClientBuilder().WithScheme(c.Scheme).WithInterceptorFuncs(interceptor.Funcs{
+				Apply: func(_ context.Context, _ ctrlclient.WithWatch, _ runtime.ApplyConfiguration, _ ...ctrlclient.ApplyOption) error {
+					applied++
+					if tt.conflict {
+						return apierrors.NewConflict(deployments, keycloakOperatorSA, fmt.Errorf("conflict"))
+					}
+					return nil
+				},
+				Get: func(_ context.Context, _ ctrlclient.WithWatch, k ctrlclient.ObjectKey, o ctrlclient.Object, _ ...ctrlclient.GetOption) error {
+					reads++
+					assert.Equal(t, len(crds)+len(controller), applied)
+					assert.Equal(t, ctrlclient.ObjectKey{Namespace: keycloakNamespace, Name: keycloakOperatorSA}, k)
+					if tt.missing {
+						cancel()
+						return apierrors.NewNotFound(deployments, k.Name)
+					}
+					d := availableDeployment(k.Name, k.Namespace)
+					d.Status.Replicas = 1
+					if tt.pending {
+						d.Generation++
+						cancel()
+					}
+					*o.(*appsv1.Deployment) = *d
+					return nil
+				},
+				Delete: func(_ context.Context, _ ctrlclient.WithWatch, o ctrlclient.Object, _ ...ctrlclient.DeleteOption) error {
+					assert.Positive(t, reads)
+					kind := kindClusterRoleBinding
+					if _, ok := o.(*rbacv1.ClusterRole); ok {
+						kind = kindClusterRole
+					} else {
+						assert.IsType(t, &rbacv1.ClusterRoleBinding{}, o)
+					}
+					deleted = append(deleted, kind+"/"+o.GetName())
+					if len(deleted) == 2 && tt.denied {
+						return fmt.Errorf("permission denied")
+					}
+					if len(deleted) == 1 {
+						return apierrors.NewNotFound(schema.GroupResource{Resource: "clusterrolebindings"}, o.GetName())
+					}
+					return nil
+				},
+			}).Build()
+			dep := capabilities.DepKeycloak
+			if tt.other {
+				dep = capabilities.DepCNPG
+			}
+			res, err := InstallDeps(ctx, &Applier{Client: c, DryRun: tt.mode}, []capabilities.Dep{dep})
+			if tt.wantErr != "" {
+				require.ErrorContains(t, err, tt.wantErr)
+			} else {
+				require.NoError(t, err)
+			}
+			if tt.conflict {
+				assert.NotEmpty(t, res.Conflicts)
+			} else {
+				assert.NotEmpty(t, res.Applied)
+			}
+			if tt.mode != DryRunNone || tt.other || tt.conflict {
+				assert.Zero(t, reads)
+			}
+			assert.Equal(t, tt.wantDeletes, deleted)
+		})
+	}
 }
