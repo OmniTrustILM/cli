@@ -45,8 +45,8 @@ $ ilmctl deps install --only cnpg,rabbitmq,keycloak
 #    Default: latest published release (CRDs applied first, then the controller).
 #    The release manifests are verified against the release checksums.txt first.
 $ ilmctl init --wait
-#    Or pin the release:
-$ ilmctl init --version v1.1.0 --wait
+#    To pin the operator for ILM 2.21.0, use its v1.2.0 release:
+$ ilmctl init --version v1.2.0 --wait
 #    Development only — install from a commit or a local checkout (checksum-free):
 $ ilmctl init --ref <commit-sha> --wait
 

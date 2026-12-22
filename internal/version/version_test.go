@@ -8,6 +8,7 @@ package version
 
 import (
 	"runtime"
+	"slices"
 	"testing"
 
 	"github.com/OmniTrustILM/operator/pkg/bom"
@@ -52,9 +53,27 @@ func TestCheckOperator(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			r := CheckOperator(tt.version)
 			assert.Equal(t, tt.wantOK, r.Supported)
+			assert.False(t, r.Preview)
 			assert.Contains(t, r.Message, tt.wantInMsg)
 			assert.NotContains(t, r.Message, "warning", "callers decide whether an unsupported version is fatal")
 			assert.ElementsMatch(t, bom.SupportedVersions(), r.SupportedVersions)
+		})
+	}
+}
+
+func TestCheckOperator_BundleVersions(t *testing.T) {
+	released := bom.SupportedVersions()
+	for _, v := range bom.AllVersions() {
+		t.Run(v, func(t *testing.T) {
+			result := CheckOperator(v)
+			wantSupported := slices.Contains(released, v)
+			assert.Equal(t, wantSupported, result.Supported)
+			assert.Equal(t, !wantSupported, result.Preview)
+			assert.Equal(t, released, result.SupportedVersions)
+			if !wantSupported {
+				assert.Contains(t, result.Message, "preview")
+				assert.NotContains(t, result.Message, "warning")
+			}
 		})
 	}
 }

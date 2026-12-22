@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"runtime"
 	"runtime/debug"
+	"slices"
 
 	"github.com/OmniTrustILM/operator/pkg/bom"
 
@@ -113,6 +114,7 @@ func Client() Info {
 // CLI's supported range.
 type CompatResult struct {
 	Supported         bool     `json:"supported"`
+	Preview           bool     `json:"preview,omitempty"`
 	Requested         string   `json:"requested"`
 	SupportedVersions []string `json:"supportedVersions"`
 	Message           string   `json:"message"`
@@ -125,16 +127,21 @@ func CheckOperator(ver string) CompatResult {
 	if requested == "" {
 		requested = bom.DefaultVersion
 	}
-	_, ok := bom.BundleFor(requested)
+	// BundleFor also resolves previews. Only released bundles are upgrade targets by default.
+	released := bom.SupportedVersions()
 	res := CompatResult{
-		Supported:         ok,
+		Supported:         slices.Contains(released, requested),
 		Requested:         requested,
-		SupportedVersions: bom.SupportedVersions(),
+		SupportedVersions: released,
 	}
-	if ok {
+	switch {
+	case res.Supported:
 		res.Message = fmt.Sprintf("%s is supported by this CLI build", requested)
-	} else {
-		res.Message = fmt.Sprintf("%s is outside the supported range %v", requested, bom.SupportedVersions())
+	case slices.Contains(bom.AllVersions(), requested):
+		res.Preview = true
+		res.Message = fmt.Sprintf("%s is a preview version", requested)
+	default:
+		res.Message = fmt.Sprintf("%s is outside the supported range %v", requested, released)
 	}
 	return res
 }

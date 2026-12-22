@@ -63,7 +63,7 @@ func NewUpgradeCommand(o *cli.Options) *cobra.Command {
 	cmd.Flags().BoolVar(&ackMessaging, "ack-messaging", false, "Acknowledge a major managed-messaging upgrade")
 	cmd.Flags().BoolVar(&ackKeycloak, "ack-keycloak", false, "Acknowledge a major managed-Keycloak upgrade")
 	cmd.Flags().BoolVar(&dryRun, "dry-run", false, "Report the planned change without patching")
-	cmd.Flags().BoolVar(&force, "force", false, "Bypass the supported-version compatibility check (does not override the no-downgrade rule)")
+	cmd.Flags().BoolVar(&force, "force", false, "Allow a preview or unknown target with a warning (forward upgrades only)")
 	return cmd
 }
 
@@ -141,13 +141,17 @@ func guardCompatibility(to string, force bool, o *cli.Options) error {
 	if compat.Supported {
 		return nil
 	}
+	target := "version " + to
+	if compat.Preview {
+		target = "preview " + target
+	}
 	if !force {
-		return fmt.Errorf("version %s is not supported by this CLI build (supported: %s); pass --force to upgrade anyway",
-			to, strings.Join(compat.SupportedVersions, ", "))
+		return fmt.Errorf("%s is not supported by this CLI build (supported: %s); pass --force to upgrade anyway",
+			target, strings.Join(compat.SupportedVersions, ", "))
 	}
 	_, _ = fmt.Fprintf(o.ErrOut,
-		"warning: version %s is not in the supported set — proceeding because --force was set (supported: %s)\n",
-		to, strings.Join(compat.SupportedVersions, ", "))
+		"warning: %s is not in the supported set — proceeding because --force was set (supported: %s)\n",
+		target, strings.Join(compat.SupportedVersions, ", "))
 	return nil
 }
 
