@@ -105,3 +105,24 @@ func TestWaitDeploymentsAvailable_NoDeployments(t *testing.T) {
 		[]*unstructured.Unstructured{crd(manifestPlatformsCRD, true)}, 300*time.Millisecond)
 	require.NoError(t, err)
 }
+
+func TestKeycloakRolloutComplete(t *testing.T) {
+	d := availableDeployment(keycloakOperatorSA, keycloakNamespace)
+	d.Status.Replicas = 1
+	d.Generation = 2
+	assert.False(t, keycloakRolloutComplete(d), "Available can refer to the old generation")
+	d.Status.ObservedGeneration = 2
+	d.Status.Replicas = 2
+	assert.False(t, keycloakRolloutComplete(d), "previous replica still present")
+	d.Status.Replicas = 1
+	assert.True(t, keycloakRolloutComplete(d))
+	d.Status.UpdatedReplicas = 0
+	assert.False(t, keycloakRolloutComplete(d))
+	d.Status.UpdatedReplicas = 1
+	d.Status.AvailableReplicas = 0
+	assert.False(t, keycloakRolloutComplete(d))
+	*d.Spec.Replicas = 0
+	d.Status.Replicas = 0
+	d.Status.UpdatedReplicas = 0
+	assert.False(t, keycloakRolloutComplete(d), "scaled to zero")
+}

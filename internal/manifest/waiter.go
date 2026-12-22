@@ -12,7 +12,6 @@ import (
 	"time"
 
 	appsv1 "k8s.io/api/apps/v1"
-	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/util/wait"
 	ctrlclient "sigs.k8s.io/controller-runtime/pkg/client"
@@ -39,24 +38,35 @@ func (a *Applier) WaitDeploymentsAvailable(ctx context.Context, applied []*unstr
 		if obj.GetKind() != kindDeployment {
 			continue
 		}
-		ns, name := obj.GetNamespace(), obj.GetName()
-		err := wait.PollUntilContextTimeout(ctx, deployPollInterval, timeout, true,
-			func(ctx context.Context) (bool, error) {
-				dep := &appsv1.Deployment{}
-				gerr := a.Client.Typed.Get(ctx, ctrlclient.ObjectKey{Namespace: ns, Name: name}, dep)
-				if gerr != nil {
-					if apierrors.IsNotFound(gerr) {
-						return false, nil
-					}
-					return false, gerr
-				}
-				return deploymentAvailable(dep), nil
-			})
-		if err != nil {
-			return fmt.Errorf("deployment %s/%s did not become Available: %w", ns, name, err)
+		key := ctrlclient.ObjectKeyFromObject(obj)
+		if err := a.waitForDeployment(ctx, key, timeout, deploymentAvailable); err != nil {
+			return fmt.Errorf("deployment %s did not become Available: %w", key, err)
 		}
 	}
 	return nil
+}
+
+func (a *Applier) waitForDeployment(ctx context.Context, key ctrlclient.ObjectKey, timeout time.Duration, ready func(*appsv1.Deployment) bool) error {
+	return wait.PollUntilContextTimeout(ctx, deployPollInterval, timeout, true,
+		func(ctx context.Context) (bool, error) {
+			var dep appsv1.Deployment
+			if err := a.Client.Typed.Get(ctx, key, &dep); err != nil {
+				return false, ctrlclient.IgnoreNotFound(err)
+			}
+			return ready(&dep), nil
+		})
+}
+
+// A previous pod can keep Available=True while the new operator is starting.
+// Keep its grants until only the updated, available replicas remain.
+func keycloakRolloutComplete(d *appsv1.Deployment) bool {
+	desired := int32(1)
+	if d.Spec.Replicas != nil {
+		desired = *d.Spec.Replicas
+	}
+	return desired > 0 && d.Status.ObservedGeneration >= d.Generation &&
+		d.Status.Replicas == desired && d.Status.UpdatedReplicas == desired &&
+		d.Status.AvailableReplicas == desired
 }
 
 // deploymentAvailable reports whether a Deployment's rollout has completed. It

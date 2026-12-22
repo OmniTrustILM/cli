@@ -46,6 +46,41 @@ before anything is applied, and a mismatched or missing entry aborts the run.
 `--manifest`, `--from-source` and `--ref` are developer sources and carry no
 published checksums, so they are applied as fetched.
 
+## Upgrading the Keycloak prerequisite
+
+**Back up the Keycloak database before reapplying prerequisites.** Running
+`ilmctl deps install` with Keycloak selected (the default) or `ilmctl init --with-deps`
+upgrades Keycloak Operator from 26.6.3 to 26.8.1. This also upgrades every
+managed Keycloak server without an explicit `spec.keycloak.managed.version`,
+because its image follows the Keycloak Operator. An explicit pin stays in place.
+Review pins across namespaces and plan to keep the server and operator versions
+aligned. On ILM 2.21.0, MCP with managed identity requires Keycloak 26.8.1 or later.
+
+Even on a fresh install, the CLI tries to delete the legacy grants after
+the operator rolls out. Kubernetes checks permissions before returning
+`NotFound`, so the account running either command needs `delete` permission
+on these cluster-scoped resources even when they are absent.
+
+| Resource | Names |
+| --- | --- |
+| ClusterRoleBindings | `keycloak-operator-allns-controller`, `keycloak-operator-allns-realmimport`, `keycloak-operator-allns-role` |
+| ClusterRole | `keycloak-operator-allns-role` |
+
+To update only this prerequisite, run the following command with the new CLI.
+
+```console
+$ ilmctl deps install --only keycloak
+```
+
+The CLI applies the four Keycloak CRDs and the upstream cluster-wide permissions.
+It waits up to five minutes for the new operator in the `keycloak` namespace
+before removing the four obsolete grants from earlier installs. If the rollout
+fails, the old grants remain. Resolve the rollout problem and rerun the same
+command. Keep the CRDs in place to preserve existing Keycloak resources.
+
+Avoid reapplying prerequisites with `ilmctl` v1.1.0 after the upgrade. It
+still requests Keycloak Operator 26.6.3.
+
 ## Upgrading a Platform instance
 
 ```console

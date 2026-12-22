@@ -12,8 +12,12 @@ package manifest
 import (
 	"context"
 	"fmt"
+	"time"
 
+	rbacv1 "k8s.io/api/rbac/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	ctrlclient "sigs.k8s.io/controller-runtime/pkg/client"
 
 	"github.com/OmniTrustILM/cli/internal/capabilities"
 )
@@ -25,7 +29,7 @@ const (
 	versionCNPG             = "1.29.1"
 	versionRabbitMQ         = "v2.21.0"
 	versionRabbitMQTopology = "v1.19.2"
-	versionKeycloak         = "26.6.3"
+	versionKeycloak         = "26.8.1"
 )
 
 // Pinned upstream source URLs, kept next to the versions they encode.
@@ -37,30 +41,35 @@ const (
 	urlRabbitMQCluster  = "https://github.com/rabbitmq/cluster-operator/releases/download/v2.21.0/cluster-operator.yml"
 	urlRabbitMQTopology = "https://github.com/rabbitmq/messaging-topology-operator/releases/download/v1.19.2/messaging-topology-operator-with-certmanager.yaml"
 
-	keycloakBase           = "https://raw.githubusercontent.com/keycloak/keycloak-k8s-resources/26.6.3/kubernetes"
+	keycloakBase           = "https://raw.githubusercontent.com/keycloak/keycloak-k8s-resources/" + versionKeycloak + "/kubernetes/cluster-wide"
+	urlKeycloakCRDOIDC     = keycloakBase + "/keycloakoidcclients.k8s.keycloak.org-v1.yml"
+	urlKeycloakCRDSAML     = keycloakBase + "/keycloaksamlclients.k8s.keycloak.org-v1.yml"
 	urlKeycloakCRDKeycloak = keycloakBase + "/keycloaks.k8s.keycloak.org-v1.yml"
 	urlKeycloakCRDRealm    = keycloakBase + "/keycloakrealmimports.k8s.keycloak.org-v1.yml"
 	urlKeycloakResources   = keycloakBase + "/kubernetes.yml"
 )
 
-// keycloakNamespace is where the keycloak-operator and its objects live; the
-// upstream manifests are published for `kubectl apply -n keycloak`.
+// Use the original installation namespace for both fresh installs and upgrades.
 const keycloakNamespace = "keycloak"
+
+var keycloakURLs = []string{
+	urlKeycloakCRDOIDC, urlKeycloakCRDRealm, urlKeycloakCRDKeycloak, urlKeycloakCRDSAML, urlKeycloakResources,
+}
 
 // Object kinds referenced across builders (deduped for consistency and to keep
 // string literals in one place).
 const (
 	kindDeployment         = "Deployment"
+	kindServiceAccount     = "ServiceAccount"
+	kindRoleBinding        = "RoleBinding"
 	kindClusterRole        = "ClusterRole"
 	kindClusterRoleBinding = "ClusterRoleBinding"
 	kindNamespace          = "Namespace"
 	kindCRD                = "CustomResourceDefinition"
 	kindCatalogSource      = "CatalogSource"
 
-	apiRBAC = "rbac.authorization.k8s.io/v1"
 	apiCore = "v1"
 
-	rbacGroup = "rbac.authorization.k8s.io"
 	groupApps = "apps"
 
 	// Unstructured object keys the builders assemble manifests from.
@@ -71,20 +80,7 @@ const (
 	keyNamespace  = "namespace"
 	keySpec       = "spec"
 
-	keycloakOperatorSA         = "keycloak-operator"
-	keycloakAllNsRole          = "keycloak-operator-allns-role"
-	verbGet                    = "get"
-	verbList                   = "list"
-	verbWatch                  = "watch"
-	verbCreate                 = "create"
-	verbDelete                 = "delete"
-	verbPatch                  = "patch"
-	verbUpdate                 = "update"
-	envKeycloakControllerNS    = "QUARKUS_OPERATOR_SDK_CONTROLLERS_KEYCLOAKCONTROLLER_NAMESPACES"
-	envKeycloakRealmImportNS   = "QUARKUS_OPERATOR_SDK_CONTROLLERS_KEYCLOAKREALMIMPORTCONTROLLER_NAMESPACES"
-	envAllNamespaces           = "JOSDK_ALL_NAMESPACES"
-	keycloakControllerRoleRef  = "keycloakcontroller-cluster-role"
-	keycloakRealmImportRoleRef = "keycloakrealmimportcontroller-cluster-role"
+	keycloakOperatorSA = "keycloak-operator"
 )
 
 // depFetch is the fetch seam. It defaults to the package-level Fetch and is
@@ -118,7 +114,7 @@ var installableDeps = []depSpec{
 	{capabilities.DepCertManager, versionCertManager, []string{urlCertManager}, buildCertManager},
 	{capabilities.DepCNPG, versionCNPG, []string{urlCNPG}, buildCNPG},
 	{capabilities.DepRabbitMQ, versionRabbitMQ, []string{urlRabbitMQCluster, urlRabbitMQTopology}, buildRabbitMQ},
-	{capabilities.DepKeycloak, versionKeycloak, []string{urlKeycloakCRDKeycloak, urlKeycloakCRDRealm, urlKeycloakResources}, buildKeycloak},
+	{capabilities.DepKeycloak, versionKeycloak, keycloakURLs, buildKeycloak},
 }
 
 // fetchSplit fetches one URL and splits it into unstructured objects, wrapping
@@ -187,47 +183,25 @@ func partitionCRDs(objs []*unstructured.Unstructured) (crds, rest []*unstructure
 	return crds, rest
 }
 
-// buildKeycloak assembles the Keycloak install set. Keycloak is the complex
-// dependency: its manifests are published for `kubectl apply -n keycloak`, so
-// the CLI reconstructs that context offline. Order returned to ApplyOrdered:
-// the Namespace and CRDs go in the crds slice (applied first, before namespaced
-// objects and before CRs), and the operator/RBAC objects go in controller.
-//
-// Steps:
-//  1. Create the keycloak Namespace.
-//  2. Fetch the two CRD files and the resources file; default the namespace on
-//     namespaced objects that lack one.
-//  3. Flip the keycloak-operator Deployment to watch all namespaces by adding
-//     two env vars to each container.
-//  4. Append the cluster-wide RBAC that all-namespaces operation needs.
+// buildKeycloak follows the upstream cluster-wide kustomization. The operator
+// already watches all namespaces and ships the corresponding RBAC.
 func buildKeycloak(ctx context.Context) (crds, controller []*unstructured.Unstructured, err error) {
-	ns := newKeycloakNamespace()
-
-	crdKeycloak, err := fetchSplit(ctx, urlKeycloakCRDKeycloak)
-	if err != nil {
-		return nil, nil, err
+	var all []*unstructured.Unstructured
+	for _, url := range keycloakURLs {
+		objs, err := fetchSplit(ctx, url)
+		if err != nil {
+			return nil, nil, err
+		}
+		all = append(all, objs...)
 	}
-	crdRealm, err := fetchSplit(ctx, urlKeycloakCRDRealm)
-	if err != nil {
-		return nil, nil, err
-	}
-	resources, err := fetchSplit(ctx, urlKeycloakResources)
-	if err != nil {
-		return nil, nil, err
-	}
-
-	all := append(append(crdKeycloak, crdRealm...), resources...)
 	defaultKeycloakNamespace(all)
-	if err := mutateKeycloakOperatorEnv(all); err != nil {
-		return nil, nil, err
+	crds, controller = partitionCRDs(all)
+	for _, o := range controller {
+		if o.GetKind() == kindDeployment && o.GetName() == keycloakOperatorSA && o.GetNamespace() == keycloakNamespace {
+			return append([]*unstructured.Unstructured{newKeycloakNamespace()}, crds...), controller, nil
+		}
 	}
-
-	crdObjs, rest := partitionCRDs(all)
-	// Namespace before CRDs so it exists ahead of any namespaced object; the
-	// RBAC follows the operator objects.
-	crds = append([]*unstructured.Unstructured{ns}, crdObjs...)
-	controller = append(rest, keycloakAllNamespacesRBAC()...)
-	return crds, controller, nil
+	return nil, nil, fmt.Errorf("keycloak: expected Deployment %s/%s not found in version %s", keycloakNamespace, keycloakOperatorSA, versionKeycloak)
 }
 
 // newKeycloakNamespace constructs the keycloak Namespace object.
@@ -239,15 +213,22 @@ func newKeycloakNamespace() *unstructured.Unstructured {
 	}}
 }
 
-// defaultKeycloakNamespace sets metadata.namespace on namespaced objects that
-// lack one. Cluster-scoped kinds (CRDs, ClusterRole/Binding) are left alone.
+// The upstream NamespaceTransformer also fills ServiceAccount subjects, even
+// inside cluster-scoped bindings. Only default fields omitted by the manifest.
 func defaultKeycloakNamespace(objs []*unstructured.Unstructured) {
 	for _, o := range objs {
-		if isClusterScoped(o.GetKind()) {
+		if !isClusterScoped(o.GetKind()) && o.GetNamespace() == "" {
+			o.SetNamespace(keycloakNamespace)
+		}
+		if o.GetKind() != kindRoleBinding && o.GetKind() != kindClusterRoleBinding {
 			continue
 		}
-		if o.GetNamespace() == "" {
-			o.SetNamespace(keycloakNamespace)
+		subjects, _ := o.Object["subjects"].([]any)
+		for _, raw := range subjects {
+			subject, _ := raw.(map[string]any)
+			if subject[keyKind] == kindServiceAccount && (subject[keyNamespace] == nil || subject[keyNamespace] == "") {
+				subject[keyNamespace] = keycloakNamespace
+			}
 		}
 	}
 }
@@ -260,137 +241,6 @@ func isClusterScoped(kind string) bool {
 	default:
 		return false
 	}
-}
-
-// mutateKeycloakOperatorEnv adds the all-namespaces env vars to every container
-// of the keycloak-operator Deployment, appending only keys not already present.
-// It returns an error if the expected Deployment is absent: a missing operator
-// Deployment means the pinned upstream manifest changed its layout, and silently
-// shipping an unconfigured (namespace-scoped) operator would break managed
-// Keycloak in every other namespace — fail loudly instead.
-func mutateKeycloakOperatorEnv(objs []*unstructured.Unstructured) error {
-	for _, o := range objs {
-		if o.GetKind() == kindDeployment && o.GetName() == keycloakOperatorSA {
-			return addAllNamespacesEnv(o)
-		}
-	}
-	return fmt.Errorf("keycloak: expected Deployment %q not found in the fetched manifest; the pinned Keycloak version (%s) may have changed its layout",
-		keycloakOperatorSA, versionKeycloak)
-}
-
-// addAllNamespacesEnv forces the two watch-all-namespaces env vars on each
-// container in the Deployment's pod template. The upstream Keycloak manifest
-// ships these keys set to JOSDK_WATCH_CURRENT (watch only the operator's own
-// namespace); a plain append-if-absent would leave that default in place and
-// silently ship a namespace-scoped operator. This upserts instead: an existing
-// key has its value overwritten to JOSDK_ALL_NAMESPACES, and a missing key is
-// appended.
-func addAllNamespacesEnv(dep *unstructured.Unstructured) error {
-	containers, found, err := unstructured.NestedSlice(dep.Object, keySpec, "template", keySpec, "containers")
-	if err != nil {
-		return fmt.Errorf("keycloak: read operator containers: %w", err)
-	}
-	if !found || len(containers) == 0 {
-		return fmt.Errorf("keycloak: operator Deployment %q has no containers to configure", keycloakOperatorSA)
-	}
-	for i := range containers {
-		c, ok := containers[i].(map[string]any)
-		if !ok {
-			continue
-		}
-		env, _ := c["env"].([]any)
-		env = upsertEnv(env, envKeycloakControllerNS, envAllNamespaces)
-		env = upsertEnv(env, envKeycloakRealmImportNS, envAllNamespaces)
-		c["env"] = env
-		containers[i] = c
-	}
-	if err := unstructured.SetNestedSlice(dep.Object, containers, keySpec, "template", keySpec, "containers"); err != nil {
-		return fmt.Errorf("keycloak: set operator containers: %w", err)
-	}
-	return nil
-}
-
-// upsertEnv sets name=value in env: if name already exists its value is
-// overwritten, otherwise a new entry is appended. It never duplicates a key.
-func upsertEnv(env []any, name, value string) []any {
-	for _, e := range env {
-		if m, ok := e.(map[string]any); ok && m[keyName] == name {
-			m["value"] = value
-			return env
-		}
-	}
-	return append(env, map[string]any{keyName: name, "value": value})
-}
-
-// keycloakAllNamespacesRBAC synthesizes the cluster-wide RBAC that the
-// keycloak-operator needs when watching all namespaces.
-//
-// The ClusterRole rules mirror the published keycloak-operator operational role
-// for the pinned Keycloak version (26.6.3) and should be re-verified against the
-// upstream role on any Keycloak version bump.
-func keycloakAllNamespacesRBAC() []*unstructured.Unstructured {
-	role := &unstructured.Unstructured{Object: map[string]any{
-		keyAPIVersion: apiRBAC,
-		keyKind:       kindClusterRole,
-		keyMetadata:   map[string]any{keyName: keycloakAllNsRole},
-		"rules": []any{
-			policyRule([]string{groupApps}, []string{"statefulsets"}, verbGet, verbList, verbWatch, verbCreate, verbDelete, verbPatch, verbUpdate),
-			policyRule([]string{""}, []string{"configmaps"}, verbGet, verbList, verbWatch),
-			policyRule([]string{""}, []string{"secrets", "services"}, verbGet, verbList, verbWatch, verbCreate, verbDelete, verbPatch, verbUpdate),
-			policyRule([]string{""}, []string{"pods"}, verbList),
-			policyRule([]string{""}, []string{"pods/log"}, verbGet),
-			policyRule([]string{"batch"}, []string{"jobs"}, verbGet, verbList, verbWatch, verbCreate, verbDelete, verbPatch, verbUpdate),
-			policyRule([]string{"networking.k8s.io"}, []string{"ingresses"}, verbGet, verbList, verbWatch, verbCreate, verbDelete, verbPatch, verbUpdate),
-			policyRule([]string{"monitoring.coreos.com"}, []string{"servicemonitors"}, verbGet, verbList, verbWatch, verbCreate, verbDelete, verbPatch, verbUpdate),
-		},
-	}}
-	return []*unstructured.Unstructured{
-		role,
-		clusterRoleBinding("keycloak-operator-allns-controller", keycloakControllerRoleRef),
-		clusterRoleBinding("keycloak-operator-allns-realmimport", keycloakRealmImportRoleRef),
-		clusterRoleBinding(keycloakAllNsRole, keycloakAllNsRole),
-	}
-}
-
-// policyRule builds one rbac PolicyRule as an unstructured map.
-func policyRule(apiGroups, resources []string, verbs ...string) map[string]any {
-	return map[string]any{
-		"apiGroups": toAnySlice(apiGroups),
-		"resources": toAnySlice(resources),
-		"verbs":     toAnySlice(verbs),
-	}
-}
-
-// clusterRoleBinding builds a ClusterRoleBinding named name that binds the
-// keycloak-operator ServiceAccount (ns keycloak) to the ClusterRole roleRef.
-func clusterRoleBinding(name, roleRef string) *unstructured.Unstructured {
-	return &unstructured.Unstructured{Object: map[string]any{
-		keyAPIVersion: apiRBAC,
-		keyKind:       kindClusterRoleBinding,
-		keyMetadata:   map[string]any{keyName: name},
-		"roleRef": map[string]any{
-			"apiGroup": rbacGroup,
-			keyKind:    kindClusterRole,
-			keyName:    roleRef,
-		},
-		"subjects": []any{
-			map[string]any{
-				keyKind:      "ServiceAccount",
-				"apiGroup":   "",
-				keyName:      keycloakOperatorSA,
-				keyNamespace: keycloakNamespace,
-			},
-		},
-	}}
-}
-
-// toAnySlice converts a []string into the []any shape unstructured requires.
-func toAnySlice(in []string) []any {
-	out := make([]any, len(in))
-	for i, v := range in {
-		out[i] = v
-	}
-	return out
 }
 
 // InstallDeps applies the selected upstream operators through the supplied
@@ -417,8 +267,34 @@ func InstallDeps(ctx context.Context, a *Applier, only []capabilities.Dep) (Appl
 		if aerr != nil {
 			return res, fmt.Errorf("install %s: apply failed: %w", s.dep, aerr)
 		}
+		if s.dep == capabilities.DepKeycloak && a.DryRun == DryRunNone {
+			if err := a.retireKeycloakGrants(ctx); err != nil {
+				return res, fmt.Errorf("install keycloak: %w", err)
+			}
+		}
 	}
 	return res, nil
+}
+
+// Only remove the four grants created by older installers. Missing grants are
+// normal on fresh installs and when retrying a partially completed upgrade.
+func (a *Applier) retireKeycloakGrants(ctx context.Context) error {
+	key := ctrlclient.ObjectKey{Namespace: keycloakNamespace, Name: keycloakOperatorSA}
+	if err := a.waitForDeployment(ctx, key, 5*time.Minute, keycloakRolloutComplete); err != nil {
+		return fmt.Errorf("waiting for deployment %s to roll out before removing legacy grants: %w", key, err)
+	}
+	const legacyRole = "keycloak-operator-allns-role"
+	for _, name := range []string{"keycloak-operator-allns-controller", "keycloak-operator-allns-realmimport", legacyRole} {
+		binding := &rbacv1.ClusterRoleBinding{ObjectMeta: metav1.ObjectMeta{Name: name}}
+		if err := ctrlclient.IgnoreNotFound(a.Client.Typed.Delete(ctx, binding)); err != nil {
+			return fmt.Errorf("delete legacy ClusterRoleBinding %s: %w", name, err)
+		}
+	}
+	role := &rbacv1.ClusterRole{ObjectMeta: metav1.ObjectMeta{Name: legacyRole}}
+	if err := ctrlclient.IgnoreNotFound(a.Client.Typed.Delete(ctx, role)); err != nil {
+		return fmt.Errorf("delete legacy ClusterRole %s: %w", legacyRole, err)
+	}
+	return nil
 }
 
 // selectDeps resolves the requested subset against installableDeps, returning
