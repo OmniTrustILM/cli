@@ -28,6 +28,7 @@ import (
 
 	"github.com/OmniTrustILM/cli/internal/cli"
 	"github.com/OmniTrustILM/cli/internal/k8s"
+	"github.com/OmniTrustILM/cli/internal/manifest"
 	"github.com/OmniTrustILM/cli/internal/render"
 )
 
@@ -305,35 +306,38 @@ func TestInit_OLMPresentApplies(t *testing.T) {
 	assert.Contains(t, out.String(), "Subscription")
 }
 
-// TestInit_WithDeps_DryRunClient verifies that --with-deps runs InstallDeps in
-// dry-run mode before the operator manifests, and that dep objects appear in the
-// output before operator objects.
-func TestInit_WithDeps_DryRunClient(t *testing.T) {
-	c := buildInitClient(t, false)
-	old := clientFor
-	clientFor = func(*cli.Options) (*k8s.Client, error) { return c, nil }
-	defer func() { clientFor = old }()
-
-	out, errOut := &bytes.Buffer{}, &bytes.Buffer{}
-	cmd := NewInitCommand(newInitOptions(out, errOut))
-	cmd.SetArgs([]string{
-		infraFromSource, operatorPath(t),
-		infraDryRunClient,
-		"--with-deps",
-		"-n", infraOperatorSys,
+func TestInit_WithDeps_DryRun(t *testing.T) {
+	restore := manifest.SetDepFetchForTest(func(_ context.Context, ref string) ([]byte, error) {
+		switch {
+		case strings.HasSuffix(ref, "/cluster-wide/kubernetes.yml"):
+			return []byte("apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: keycloak-operator\n"), nil
+		case strings.Contains(ref, "cert-manager"):
+			return []byte("apiVersion: v1\nkind: Namespace\nmetadata:\n  name: cert-manager\n"), nil
+		default:
+			return nil, nil
+		}
 	})
-	require.NoError(t, cmd.Execute())
-	outStr := out.String()
-	// Both dep objects and operator objects must appear in dry-run output.
-	assert.Contains(t, outStr, infraDryRun)
-	// Dep objects (cert-manager) must appear before operator objects (ilm-operator-controller-manager).
-	depIdx := strings.Index(outStr, "cert-manager")
-	opIdx := strings.Index(outStr, operatorDeployment)
-	assert.True(t, depIdx >= 0, "expected cert-manager dep object in output")
-	assert.True(t, opIdx >= 0, "expected ilm-operator-controller-manager operator object in output")
-	assert.Less(t, depIdx, opIdx, "dep objects must appear before operator objects in output")
-	// Verify errOut is empty (--wait not passed, no unexpected notices).
-	assert.Empty(t, errOut.String())
+	defer restore()
+	old := clientFor
+	defer func() { clientFor = old }()
+	for _, mode := range []string{infraDryRunClient, "--dry-run=server"} {
+		t.Run(mode, func(t *testing.T) {
+			c := buildInitClient(t, false)
+			clientFor = func(*cli.Options) (*k8s.Client, error) { return c, nil }
+			out, errOut := &bytes.Buffer{}, &bytes.Buffer{}
+			cmd := NewInitCommand(newInitOptions(out, errOut))
+			cmd.SetArgs([]string{infraFromSource, operatorPath(t), mode, "--with-deps", "-n", infraOperatorSys})
+			require.NoError(t, cmd.Execute())
+			assert.Contains(t, out.String(), infraDryRun)
+			cert := strings.Index(out.String(), "cert-manager")
+			kc := strings.Index(out.String(), "Deployment/keycloak/keycloak-operator")
+			op := strings.Index(out.String(), operatorDeployment)
+			assert.GreaterOrEqual(t, cert, 0)
+			assert.Less(t, cert, kc)
+			assert.Less(t, kc, op)
+			assert.Empty(t, errOut.String())
+		})
+	}
 }
 
 // TestInit_InvalidDryRun verifies that an unrecognised --dry-run value returns

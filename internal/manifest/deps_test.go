@@ -11,10 +11,19 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	appsv1 "k8s.io/api/apps/v1"
+	rbacv1 "k8s.io/api/rbac/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
+	ctrlclient "sigs.k8s.io/controller-runtime/pkg/client"
+	ctrlfake "sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	"github.com/OmniTrustILM/cli/internal/capabilities"
 )
@@ -400,4 +409,107 @@ func TestBuildKeycloak_MissingOperatorDeployment_Errors(t *testing.T) {
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "not found")
 	assert.Contains(t, err.Error(), versionKeycloak)
+}
+
+func TestInstallDeps_KeycloakCleanup(t *testing.T) {
+	fetch, _ := recordingFetch(t)
+	withFetch(t, fetch)
+	deployments := schema.GroupResource{Group: "apps", Resource: "deployments"}
+	crds, controller := keycloakObjects(t)
+	established := []*unstructured.Unstructured{crd("clusters.postgresql.cnpg.io", true)}
+	for _, obj := range crds[1:] {
+		established = append(established, crd(obj.GetName(), true))
+	}
+	legacy := []string{
+		"ClusterRoleBinding/keycloak-operator-allns-controller",
+		"ClusterRoleBinding/keycloak-operator-allns-realmimport",
+		"ClusterRoleBinding/keycloak-operator-allns-role",
+		"ClusterRole/keycloak-operator-allns-role",
+	}
+	for _, tt := range []struct {
+		name                                      string
+		mode                                      DryRunMode
+		other, conflict, missing, pending, denied bool
+		wantErr                                   string
+		wantDeletes                               []string
+	}{
+		{name: "upgrade", wantDeletes: legacy},
+		{name: "client dry run", mode: DryRunClient},
+		{name: "server dry run", mode: DryRunServer},
+		{name: "cnpg only", other: true},
+		{name: "apply conflict", conflict: true, wantErr: "conflict"},
+		{name: "missing deployment", missing: true, wantErr: "context canceled"},
+		{name: "previous deployment available", pending: true, wantErr: "context canceled"},
+		{name: "cleanup forbidden", denied: true, wantErr: "keycloak-operator-allns-realmimport", wantDeletes: legacy[:2]},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+			defer cancel()
+			c := testClient(t, established...)
+			var deleted []string
+			applied, reads := 0, 0
+			c.Typed = ctrlfake.NewClientBuilder().WithScheme(c.Scheme).WithInterceptorFuncs(interceptor.Funcs{
+				Apply: func(_ context.Context, _ ctrlclient.WithWatch, _ runtime.ApplyConfiguration, _ ...ctrlclient.ApplyOption) error {
+					applied++
+					if tt.conflict {
+						return apierrors.NewConflict(deployments, keycloakOperatorSA, fmt.Errorf("conflict"))
+					}
+					return nil
+				},
+				Get: func(_ context.Context, _ ctrlclient.WithWatch, k ctrlclient.ObjectKey, o ctrlclient.Object, _ ...ctrlclient.GetOption) error {
+					reads++
+					assert.Equal(t, len(crds)+len(controller), applied)
+					assert.Equal(t, ctrlclient.ObjectKey{Namespace: keycloakNamespace, Name: keycloakOperatorSA}, k)
+					if tt.missing {
+						cancel()
+						return apierrors.NewNotFound(deployments, k.Name)
+					}
+					d := availableDeployment(k.Name, k.Namespace)
+					d.Status.Replicas = 1
+					if tt.pending {
+						d.Generation++
+						cancel()
+					}
+					*o.(*appsv1.Deployment) = *d
+					return nil
+				},
+				Delete: func(_ context.Context, _ ctrlclient.WithWatch, o ctrlclient.Object, _ ...ctrlclient.DeleteOption) error {
+					assert.Positive(t, reads)
+					kind := kindClusterRoleBinding
+					if _, ok := o.(*rbacv1.ClusterRole); ok {
+						kind = kindClusterRole
+					} else {
+						assert.IsType(t, &rbacv1.ClusterRoleBinding{}, o)
+					}
+					deleted = append(deleted, kind+"/"+o.GetName())
+					if len(deleted) == 2 && tt.denied {
+						return fmt.Errorf("permission denied")
+					}
+					if len(deleted) == 1 {
+						return apierrors.NewNotFound(schema.GroupResource{Resource: "clusterrolebindings"}, o.GetName())
+					}
+					return nil
+				},
+			}).Build()
+			dep := capabilities.DepKeycloak
+			if tt.other {
+				dep = capabilities.DepCNPG
+			}
+			res, err := InstallDeps(ctx, &Applier{Client: c, DryRun: tt.mode}, []capabilities.Dep{dep})
+			if tt.wantErr != "" {
+				require.ErrorContains(t, err, tt.wantErr)
+			} else {
+				require.NoError(t, err)
+			}
+			if tt.conflict {
+				assert.NotEmpty(t, res.Conflicts)
+			} else {
+				assert.NotEmpty(t, res.Applied)
+			}
+			if tt.mode != DryRunNone || tt.other || tt.conflict {
+				assert.Zero(t, reads)
+			}
+			assert.Equal(t, tt.wantDeletes, deleted)
+		})
+	}
 }

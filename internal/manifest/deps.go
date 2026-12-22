@@ -12,8 +12,12 @@ package manifest
 import (
 	"context"
 	"fmt"
+	"time"
 
+	rbacv1 "k8s.io/api/rbac/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	ctrlclient "sigs.k8s.io/controller-runtime/pkg/client"
 
 	"github.com/OmniTrustILM/cli/internal/capabilities"
 )
@@ -263,8 +267,34 @@ func InstallDeps(ctx context.Context, a *Applier, only []capabilities.Dep) (Appl
 		if aerr != nil {
 			return res, fmt.Errorf("install %s: apply failed: %w", s.dep, aerr)
 		}
+		if s.dep == capabilities.DepKeycloak && a.DryRun == DryRunNone {
+			if err := a.retireKeycloakGrants(ctx); err != nil {
+				return res, fmt.Errorf("install keycloak: %w", err)
+			}
+		}
 	}
 	return res, nil
+}
+
+// Only remove the four grants created by older installers. Missing grants are
+// normal on fresh installs and when retrying a partially completed upgrade.
+func (a *Applier) retireKeycloakGrants(ctx context.Context) error {
+	key := ctrlclient.ObjectKey{Namespace: keycloakNamespace, Name: keycloakOperatorSA}
+	if err := a.waitForDeployment(ctx, key, 5*time.Minute, keycloakRolloutComplete); err != nil {
+		return fmt.Errorf("waiting for deployment %s to roll out before removing legacy grants: %w", key, err)
+	}
+	const legacyRole = "keycloak-operator-allns-role"
+	for _, name := range []string{"keycloak-operator-allns-controller", "keycloak-operator-allns-realmimport", legacyRole} {
+		binding := &rbacv1.ClusterRoleBinding{ObjectMeta: metav1.ObjectMeta{Name: name}}
+		if err := ctrlclient.IgnoreNotFound(a.Client.Typed.Delete(ctx, binding)); err != nil {
+			return fmt.Errorf("delete legacy ClusterRoleBinding %s: %w", name, err)
+		}
+	}
+	role := &rbacv1.ClusterRole{ObjectMeta: metav1.ObjectMeta{Name: legacyRole}}
+	if err := ctrlclient.IgnoreNotFound(a.Client.Typed.Delete(ctx, role)); err != nil {
+		return fmt.Errorf("delete legacy ClusterRole %s: %w", legacyRole, err)
+	}
+	return nil
 }
 
 // selectDeps resolves the requested subset against installableDeps, returning
