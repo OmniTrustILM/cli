@@ -203,7 +203,7 @@ func TestReleaseWorkflow(t *testing.T) {
 	wf := readYAML(t, filepath.Join(repoRoot(t), releaseWorkflow))
 
 	cosign := stepWith(t, wf, "goreleaser", "sigstore/cosign-installer")
-	require.Equal(t, "v3.0.2", cosign["cosign-release"],
+	require.Equal(t, "v3.1.7", cosign["cosign-release"],
 		"the sign-blob flags in %s are verified against exactly this cosign release", goreleaserFile)
 
 	gr := stepWith(t, wf, "goreleaser", "goreleaser/goreleaser-action")

@@ -3,7 +3,7 @@
 ## Module
 
 ```
-github.com/OmniTrustILM/cli   go 1.26
+github.com/OmniTrustILM/cli   go 1.27
 ```
 
 `ilmctl` depends on the operator as an ordinary published Go module, pinned in
