@@ -250,6 +250,8 @@ func TestUpgrade_PreviewRequiresForce(t *testing.T) {
 	}
 }
 
+const notAVersionNumber = "latest"
+
 // runUpgradeCommand runs `platform upgrade` against the fixture Platform and returns the
 // command's error and the spec.version it left behind.
 func runUpgradeCommand(t *testing.T, observed, spec string, args ...string) (string, error) {
@@ -269,7 +271,7 @@ func runUpgradeCommand(t *testing.T, observed, spec string, args ...string) (str
 }
 
 func TestUpgrade_RejectsTargetThatIsNotAVersionNumber(t *testing.T) {
-	for _, target := range []string{"2.17.0-rc1", "latest", "develop"} {
+	for _, target := range []string{"2.17.0-rc1", notAVersionNumber, "develop"} {
 		t.Run(target, func(t *testing.T) {
 			got, err := runUpgradeCommand(t, platformVer2180, platformVer2180, platformFlagTo, target, platformFlagForce)
 			require.Error(t, err)
@@ -288,7 +290,7 @@ func TestUpgrade_ComparesWithSpecVersionUntilOneIsObserved(t *testing.T) {
 }
 
 func TestUpgrade_RepairsVersionThatWasNeverObserved(t *testing.T) {
-	for _, spec := range []string{"", "latest"} {
+	for _, spec := range []string{"", notAVersionNumber} {
 		got, err := runUpgradeCommand(t, "", spec, platformFlagTo, platformVer2180)
 		require.NoError(t, err)
 		assert.Equal(t, platformVer2180, got)

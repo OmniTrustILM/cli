@@ -80,23 +80,23 @@ func TestCheckOperator_BundleVersions(t *testing.T) {
 
 // The pinned operator may carry no preview, so this uses versions of its own.
 func TestCheckVersion_TellsPreviewFromUnknown(t *testing.T) {
-	released := []string{"1.0.0", "1.1.0"}
-	all := []string{"1.0.0", "1.1.0", "1.2.0"}
+	const released, preview = "1.1.0", "1.2.0"
+	supported := []string{released}
 	for _, tt := range []struct {
 		version            string
 		supported, preview bool
 		message            string
 	}{
-		{"1.1.0", true, false, "supported"},
-		{"1.2.0", false, true, "preview"},
+		{released, true, false, "supported by this CLI build"},
+		{preview, false, true, "preview"},
 		{"1.3.0", false, false, "outside the supported range"},
 	} {
 		t.Run(tt.version, func(t *testing.T) {
-			r := checkVersion(tt.version, released, all)
+			r := checkVersion(tt.version, supported, []string{released, preview})
 			assert.Equal(t, tt.supported, r.Supported)
 			assert.Equal(t, tt.preview, r.Preview)
 			assert.Contains(t, r.Message, tt.message)
-			assert.Equal(t, released, r.SupportedVersions, "a preview is never advertised")
+			assert.Equal(t, supported, r.SupportedVersions, "a preview is never advertised")
 		})
 	}
 }
