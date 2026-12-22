@@ -56,6 +56,16 @@ because its image follows the Keycloak Operator. An explicit pin stays in place.
 Review pins across namespaces and plan to keep the server and operator versions
 aligned. On ILM 2.21.0, MCP with managed identity requires Keycloak 26.8.1 or later.
 
+Even on a fresh install, the CLI tries to delete the legacy grants after
+the operator rolls out. Kubernetes checks permissions before returning
+`NotFound`, so the account running either command needs `delete` permission
+on these cluster-scoped resources even when they are absent.
+
+| Resource | Names |
+| --- | --- |
+| ClusterRoleBindings | `keycloak-operator-allns-controller`, `keycloak-operator-allns-realmimport`, `keycloak-operator-allns-role` |
+| ClusterRole | `keycloak-operator-allns-role` |
+
 To update only this prerequisite, run the following command with the new CLI.
 
 ```console

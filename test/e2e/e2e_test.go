@@ -374,9 +374,10 @@ func TestDepsKeycloak(t *testing.T) {
 		runInstall(t, install...)
 	}
 	assertKeycloakInstallation(t)
+	assertKeycloakReconciles(t)
+
 	runInstall(t, install...)
 	assertKeycloakInstallation(t)
-	assertKeycloakReconciles(t)
 }
 
 func runInstall(t *testing.T, args ...string) {
