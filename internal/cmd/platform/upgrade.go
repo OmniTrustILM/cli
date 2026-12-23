@@ -63,7 +63,7 @@ func NewUpgradeCommand(o *cli.Options) *cobra.Command {
 	cmd.Flags().BoolVar(&ackMessaging, "ack-messaging", false, "Acknowledge a major managed-messaging upgrade")
 	cmd.Flags().BoolVar(&ackKeycloak, "ack-keycloak", false, "Acknowledge a major managed-Keycloak upgrade")
 	cmd.Flags().BoolVar(&dryRun, "dry-run", false, "Report the planned change without patching")
-	cmd.Flags().BoolVar(&force, "force", false, "Bypass the supported-version compatibility check (does not override the no-downgrade rule)")
+	cmd.Flags().BoolVar(&force, "force", false, "Allow a preview or unknown target with a warning (forward upgrades only)")
 	return cmd
 }
 
@@ -97,7 +97,7 @@ func runUpgrade(cmd *cobra.Command, o *cli.Options, req upgradeRequest) error {
 	if err := guardForwardOnly(req.to, current); err != nil {
 		return err
 	}
-	if err := guardCompatibility(req.to, req.force, o); err != nil {
+	if err := guardCompatibility(version.CheckOperator(req.to), req.force, o); err != nil {
 		return err
 	}
 	patched := applyAckFlags(p, req.to, req.ackDB, req.ackMsg, req.ackKC)
@@ -121,9 +121,14 @@ func effectiveVersion(p *otilmv1alpha1.Platform) string {
 	return p.Spec.Version
 }
 
-// guardForwardOnly rejects --to values that are not strictly ahead of current.
-// It is a no-op when current is empty (the Platform has never been reconciled).
+// guardForwardOnly rejects --to values that are not strictly ahead of current, and those that
+// are not version numbers, because they cannot be compared. Any version number is accepted when
+// current is empty or not one itself (the Platform has never been reconciled).
 func guardForwardOnly(to, current string) error {
+	if _, ok := splitVersion(to); !ok {
+		return fmt.Errorf("--to %q is not a version number; supported versions: %s",
+			to, strings.Join(version.SupportedVersions(), ", "))
+	}
 	if current == "" {
 		return nil
 	}
@@ -136,18 +141,21 @@ func guardForwardOnly(to, current string) error {
 
 // guardCompatibility rejects unsupported target versions unless --force is set,
 // in which case it emits a warning and continues.
-func guardCompatibility(to string, force bool, o *cli.Options) error {
-	compat := version.CheckOperator(to)
+func guardCompatibility(compat version.CompatResult, force bool, o *cli.Options) error {
 	if compat.Supported {
 		return nil
 	}
+	target := "version " + compat.Requested
+	if compat.Preview {
+		target = "preview " + target
+	}
 	if !force {
-		return fmt.Errorf("version %s is not supported by this CLI build (supported: %s); pass --force to upgrade anyway",
-			to, strings.Join(compat.SupportedVersions, ", "))
+		return fmt.Errorf("%s is not supported by this CLI build (supported: %s); pass --force to upgrade anyway",
+			target, strings.Join(compat.SupportedVersions, ", "))
 	}
 	_, _ = fmt.Fprintf(o.ErrOut,
-		"warning: version %s is not in the supported set — proceeding because --force was set (supported: %s)\n",
-		to, strings.Join(compat.SupportedVersions, ", "))
+		"warning: %s is not in the supported set — proceeding because --force was set (supported: %s)\n",
+		target, strings.Join(compat.SupportedVersions, ", "))
 	return nil
 }
 

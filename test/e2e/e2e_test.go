@@ -412,7 +412,7 @@ func assertLegacyGrants(t *testing.T, want bool) {
 
 func assertKeycloakInstallation(t *testing.T) {
 	t.Helper()
-	assertKeycloakImage(t, "26.8.1")
+	assertKeycloakImage(t, "26.8.4")
 	waitDeploymentAvailable(t, keycloakNamespace, 5*time.Minute)
 	assertLegacyGrants(t, false)
 	for _, name := range []string{"keycloak", "keycloakrealmimport", "keycloakoidcclient", "keycloaksamlclient"} {
@@ -465,7 +465,7 @@ spec:
 		t.Fatalf("operator did not reconcile Keycloak in %s: %s", ns, status)
 	}
 	image, code := kubectl(t, "-n", ns, "get", "statefulset/sample", "-o", "jsonpath={.spec.template.spec.containers[0].image}")
-	if code != 0 || image != "quay.io/keycloak/keycloak:26.8.1" {
+	if code != 0 || image != "quay.io/keycloak/keycloak:26.8.4" {
 		t.Fatalf("unexpected managed Keycloak image %q (exit %d)", image, code)
 	}
 }

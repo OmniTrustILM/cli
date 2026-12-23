@@ -1635,7 +1635,7 @@ ilmctl platform upgrade NAME [flags]
       --ack-keycloak[=true|false]    Acknowledge a major managed-Keycloak upgrade
       --ack-messaging[=true|false]   Acknowledge a major managed-messaging upgrade
       --dry-run[=true|false]         Report the planned change without patching
-      --force[=true|false]           Bypass the supported-version compatibility check (does not override the no-downgrade rule)
+      --force[=true|false]           Allow a preview or unknown target with a warning (forward upgrades only)
   -h, --help[=true|false]            help for upgrade
   -n, --namespace string             Namespace of the Platform (default from context)
       --to string                    Target version (required)
